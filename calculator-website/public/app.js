@@ -1,12 +1,14 @@
-// Simple calculator logic with safe evaluation
+// Refactored calculator logic for robustness and phone-like behavior
 const display = document.getElementById('display');
 const exprLine = document.getElementById('expr');
-let current = '0';
-let operator = null;
-let operand = null;
-let overwrite = true;
-let lastExpr = null; // keep last full expression after equals
-let clearExprTimer = null;
+let current = '0';               // current input as string
+let operator = null;             // pending operator ('+', '-', '*', '/')
+let operand = null;              // left operand (number)
+let overwrite = true;            // whether next number input should overwrite current
+let lastExpr = null;             // last expression string shown after equals
+let clearExprTimer = null;       // timer to clear lastExpr
+let lastOp = null;               // for repeated equals: { op, operand }
+const MAX_SIG_DIGITS = 12;
 
 function opSymbol(op) {
   if (op === '*') return '×';
@@ -15,58 +17,90 @@ function opSymbol(op) {
   return op; // +
 }
 
+function clampInputString(s) {
+  // Limit significant digits (not counting decimal point or minus)
+  const isNeg = s.startsWith('-');
+  const parts = s.replace('-', '').split('.');
+  const intPart = parts[0] || '0';
+  const fracPart = parts[1] || '';
+  const sig = intPart.replace(/^0+/, '') + fracPart; // rough sig digits
+  if (sig.length <= MAX_SIG_DIGITS) return s;
+  // trim fraction to fit
+  const allowedFrac = Math.max(0, MAX_SIG_DIGITS - Math.max(1, intPart.replace(/^0+/, '').length));
+  return (isNeg ? '-' : '') + intPart + (allowedFrac > 0 && fracPart ? '.' + fracPart.slice(0, allowedFrac) : '');
+}
+
 function formatNumber(n) {
   if (n === 'Error') return n;
   const num = Number(n);
   if (!isFinite(num)) return 'Error';
-  // shorten large numbers, keep precision
-  if (Math.abs(num) >= 1e12) return num.toExponential(6);
-  // Remove trailing zeros from decimal representation
-  let s = num.toString();
+  // avoid very long float tails, keep up to MAX_SIG_DIGITS significant digits
+  const abs = Math.abs(num);
+  if (abs !== 0 && (abs >= 1e12 || abs < 1e-9)) {
+    return num.toExponential(6);
+  }
+  // Round to reasonable precision
+  const rounded = Math.round((num + Number.EPSILON) * Math.pow(10, MAX_SIG_DIGITS)) / Math.pow(10, MAX_SIG_DIGITS);
+  // Convert to string and trim trailing zeros
+  let s = rounded.toString();
   if (s.includes('.')) {
-    // limit to 12 significant digits total
-    s = (Math.round((num + Number.EPSILON) * 1e12) / 1e12).toString();
+    s = s.replace(/(?:\.\d*?)0+$/,'').replace(/\.$/, '');
   }
   return s;
+}
+
+function showExpr(text) {
+  exprLine.textContent = text || '';
 }
 
 function updateDisplay() {
   display.textContent = formatNumber(current);
 
-  // If an operator is active, show operand op current (the number you're using the operation with)
+  // If an operator + operand exist, show the expression being built
   if (operator && operand !== null) {
-    exprLine.textContent = `${formatNumber(operand)} ${opSymbol(operator)} ${formatNumber(current)}`;
-    lastExpr = null; // clear any last expression while building
+    // if overwrite (just selected operator) show left operand + operator, else show full operand op current
+    if (overwrite) {
+      showExpr(`${formatNumber(operand)} ${opSymbol(operator)}`);
+    } else {
+      showExpr(`${formatNumber(operand)} ${opSymbol(operator)} ${formatNumber(current)}`);
+    }
+    lastExpr = null;
     if (clearExprTimer) { clearTimeout(clearExprTimer); clearExprTimer = null; }
     return;
   }
 
   // If a recent full expression exists (after equals), keep it visible briefly
   if (lastExpr) {
-    exprLine.textContent = lastExpr;
+    showExpr(lastExpr);
     return;
   }
 
-  exprLine.textContent = '';
+  showExpr('');
 }
 
 function inputNumber(n) {
   if (current === 'Error') clearAll();
   if (overwrite) {
-    current = n === '.' ? '0.' : n;
+    // start a new number
+    if (n === '.') current = '0.';
+    else current = n;
     overwrite = false;
   } else {
     if (n === '.' && current.includes('.')) return;
-    current = current === '0' && n !== '.' ? n : current + n;
+    // avoid leading zeros like '00' except when decimal
+    if (current === '0' && n !== '.') current = n;
+    else current = current + n;
   }
+  current = clampInputString(current);
   updateDisplay();
 }
 
 function clearAll() {
-  current = '0'; operator = null; operand = null; overwrite = true; lastExpr = null; if (clearExprTimer) { clearTimeout(clearExprTimer); clearExprTimer = null; } updateDisplay();
+  current = '0'; operator = null; operand = null; overwrite = true; lastExpr = null; lastOp = null; if (clearExprTimer) { clearTimeout(clearExprTimer); clearExprTimer = null; } updateDisplay();
 }
 
 function deleteLast() {
+  if (current === 'Error') { clearAll(); return; }
   if (overwrite) { clearAll(); return; }
   if (current.length === 1 || (current.length === 2 && current.startsWith('-'))) { current = '0'; overwrite = true; }
   else current = current.slice(0, -1);
@@ -74,9 +108,9 @@ function deleteLast() {
 }
 
 function negate() {
-  if (current === '0' || current === 'Error') return;
-  if (current.startsWith('-')) current = current.slice(1);
-  else current = '-' + current;
+  if (current === 'Error') return;
+  if (current === '0') return;
+  current = current.startsWith('-') ? current.slice(1) : '-' + current;
   updateDisplay();
 }
 
@@ -84,14 +118,24 @@ function percent() {
   if (current === 'Error') return;
   const v = parseFloat(current);
   if (isNaN(v)) return;
-  current = (v / 100).toString();
+  if (operator && operand !== null) {
+    // treat as percentage of the left operand (phone calculator behavior): operand * (v/100)
+    current = (operand * (v / 100)).toString();
+  } else {
+    current = (v / 100).toString();
+  }
+  current = clampInputString(current);
   updateDisplay();
 }
 
 function applyOp(op) {
   if (current === 'Error') return;
+  // If user presses an operator twice, change the operator
+  if (operator && overwrite) {
+    operator = op; updateDisplay(); return;
+  }
+  // If there's a pending operator and a new number entered, compute first (left-to-right)
   if (operator && !overwrite) {
-    // chain compute first
     compute();
   }
   operand = parseFloat(current);
@@ -102,43 +146,86 @@ function applyOp(op) {
 }
 
 function compute() {
-  if (operator == null || operand == null) return;
-  const a = operand;
-  const b = parseFloat(current);
-  if (isNaN(b)) return;
-  let res = 0;
-  switch (operator) {
-    case '+': res = a + b; break;
-    case '-': res = a - b; break;
-    case '*': res = a * b; break;
-    case '/': res = b === 0 ? 'Error' : a / b; break;
-  }
+  // If we have a pending operator, compute operand (left) op current (right)
+  if (operator != null && operand != null) {
+    const a = operand;
+    const b = parseFloat(current);
+    if (isNaN(b)) return;
+    let res;
+    switch (operator) {
+      case '+': res = a + b; break;
+      case '-': res = a - b; break;
+      case '*': res = a * b; break;
+      case '/': res = b === 0 ? 'Error' : a / b; break;
+      default: return;
+    }
 
-  // Prepare expression to show (e.g. "12 + 7 =")
-  const exprText = `${formatNumber(a)} ${opSymbol(operator)} ${formatNumber(b)} =`;
+    const exprText = `${formatNumber(a)} ${opSymbol(operator)} ${formatNumber(b)} =`;
 
-  if (res === 'Error') {
-    current = 'Error';
+    if (res === 'Error' || !isFinite(res)) {
+      current = 'Error';
+      lastExpr = exprText;
+      display.textContent = current;
+      showExpr(lastExpr);
+      operator = null; operand = null; overwrite = true;
+      lastOp = null;
+      if (clearExprTimer) clearTimeout(clearExprTimer);
+      clearExprTimer = setTimeout(() => { lastExpr = null; showExpr(''); clearExprTimer = null; }, 3000);
+      return;
+    }
+
+    // store lastOp for repeated equals (a op b -> pressing '=' again repeats with b)
+    lastOp = { op: operator, operand: b };
+
+    // set current to result
+    current = (Math.round((res + Number.EPSILON) * 1e12) / 1e12).toString();
+
+    // show expression briefly
     lastExpr = exprText;
-    display.textContent = current;
-    exprLine.textContent = lastExpr;
+    display.textContent = formatNumber(current);
+
     operator = null; operand = null; overwrite = true;
+
     if (clearExprTimer) clearTimeout(clearExprTimer);
-    clearExprTimer = setTimeout(() => { lastExpr = null; exprLine.textContent = ''; clearExprTimer = null; }, 3000);
+    clearExprTimer = setTimeout(() => { lastExpr = null; showExpr(''); clearExprTimer = null; }, 3000);
     return;
   }
 
-  current = (Math.round((res + Number.EPSILON) * 1e12) / 1e12).toString();
+  // If there's no pending operator but lastOp exists, apply repeated-equals behavior: current op lastOp.operand
+  if (lastOp && lastOp.op && typeof lastOp.operand === 'number') {
+    const a = parseFloat(current);
+    const b = lastOp.operand;
+    let res;
+    switch (lastOp.op) {
+      case '+': res = a + b; break;
+      case '-': res = a - b; break;
+      case '*': res = a * b; break;
+      case '/': res = b === 0 ? 'Error' : a / b; break;
+      default: return;
+    }
 
-  // show the completed expression briefly
-  lastExpr = exprText;
-  display.textContent = formatNumber(current);
-  exprLine.textContent = lastExpr;
+    const exprText = `${formatNumber(a)} ${opSymbol(lastOp.op)} ${formatNumber(b)} =`;
 
-  operator = null; operand = null; overwrite = true;
+    if (res === 'Error' || !isFinite(res)) {
+      current = 'Error';
+      lastExpr = exprText;
+      display.textContent = current;
+      showExpr(lastExpr);
+      overwrite = true;
+      if (clearExprTimer) clearTimeout(clearExprTimer);
+      clearExprTimer = setTimeout(() => { lastExpr = null; showExpr(''); clearExprTimer = null; }, 3000);
+      return;
+    }
 
-  if (clearExprTimer) clearTimeout(clearExprTimer);
-  clearExprTimer = setTimeout(() => { lastExpr = null; exprLine.textContent = ''; clearExprTimer = null; }, 3000);
+    current = (Math.round((res + Number.EPSILON) * 1e12) / 1e12).toString();
+    lastExpr = exprText;
+    display.textContent = formatNumber(current);
+    overwrite = true;
+
+    if (clearExprTimer) clearTimeout(clearExprTimer);
+    clearExprTimer = setTimeout(() => { lastExpr = null; showExpr(''); clearExprTimer = null; }, 3000);
+    return;
+  }
 }
 
 // button handling
